@@ -28,6 +28,8 @@ import requests
 import config
 import etf_flows
 import settings
+import treasuries
+import volume
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -58,6 +60,11 @@ def fmt_pct_signed(value: float) -> str:
     return f"{sign}{abs(value):.1f}%"
 
 
+def fmt_btc(value: float) -> str:
+    """Format a BTC amount with a space thousands separator (rounded)."""
+    return f"{abs(round(value)):,}".replace(",", "\u00a0")
+
+
 # ---------------------------------------------------------------------------
 # State persistence
 # ---------------------------------------------------------------------------
@@ -68,11 +75,23 @@ def _default_state() -> dict:
         "last_volatility_alert": None,  # iso_utc or None
         "fired_fomc": [],             # e.g. "2026-06-17:24h"
         "levels": {},                 # e.g. {"down_61000": true}
+        "step_ref": None,             # anchor price for $-step alerts
         "etf": {
             "last_checked_et_date": None,
             "last_attempt_utc": None,
             "recent_signs": [],       # oldest first, values in {-1, 0, 1}
             "reported": [],           # e.g. "2026-06-09:up"
+        },
+        "volume": {
+            "last_checked_utc": None,
+            "last_attempt_utc": None,
+            "last_buy_alert_open": None,   # candle open_time we last alerted on
+            "last_sell_alert_open": None,
+        },
+        "treasuries": {
+            "last_checked_et_date": None,
+            "last_attempt_utc": None,
+            "holdings": {},           # display_name -> last known BTC holdings
         },
         "fomc_last_checked_utc": None,
     }
@@ -89,11 +108,14 @@ def load_state() -> dict:
         return _default_state()
 
     # Merge onto defaults so missing keys (e.g. after upgrades) are filled in.
-    state = _default_state()
+    defaults = _default_state()
+    state = defaults.copy()
     state.update(data)
-    etf_default = _default_state()["etf"]
-    etf_default.update(state.get("etf") or {})
-    state["etf"] = etf_default
+    # Deep-merge the nested dicts so new sub-keys survive upgrades.
+    for key in ("etf", "volume", "treasuries"):
+        merged = defaults[key].copy()
+        merged.update(state.get(key) or {})
+        state[key] = merged
     return state
 
 
@@ -231,6 +253,45 @@ def check_price_levels(state: dict, current_price: float) -> list[str]:
 
     state["last_price"] = current_price
     return alerts
+
+
+# ---------------------------------------------------------------------------
+# ALERT 1b — fixed $-step moves (e.g. every $500 up/down)
+# ---------------------------------------------------------------------------
+def check_price_step(state: dict, current_price: float) -> list[str]:
+    """Alert on every full PRICE_STEP_USD move from the last anchor.
+
+    Uses full-step hysteresis: the anchor only advances after a step fires, so
+    small oscillations around a boundary never spam.
+    """
+    step = config.PRICE_STEP_USD
+    if not step or step <= 0:
+        return []
+
+    anchor = state.get("step_ref")
+    if anchor is None:
+        state["step_ref"] = current_price
+        return []
+
+    diff = current_price - anchor
+    if abs(diff) < step:
+        return []
+
+    steps = int(abs(diff) // step)
+    delta = steps * step
+    if diff > 0:
+        msg = (
+            f"🟢 BTC вырос на ${fmt_money(delta)}. "
+            f"Текущая цена: ${fmt_money(current_price)}"
+        )
+        state["step_ref"] = anchor + delta
+    else:
+        msg = (
+            f"🔻 BTC упал на ${fmt_money(delta)}. "
+            f"Текущая цена: ${fmt_money(current_price)}"
+        )
+        state["step_ref"] = anchor - delta
+    return [msg]
 
 
 # ---------------------------------------------------------------------------
@@ -430,6 +491,137 @@ def check_etf_flows(state: dict, now: datetime) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# ALERT 5 — buy/sell volume spikes
+# ---------------------------------------------------------------------------
+def check_volume(state: dict, now: datetime) -> list[str]:
+    """Alert when the latest closed candle's buy or sell volume spikes.
+
+    Runs on its own cadence; compares the latest closed candle against the
+    average of the previous ``VOLUME_LOOKBACK_CANDLES`` candles. Each candle is
+    alerted on at most once per direction.
+    """
+    vol_state = state.setdefault("volume", _default_state()["volume"])
+
+    last_checked = _parse_iso(vol_state.get("last_checked_utc"))
+    if last_checked is not None:
+        elapsed = (now - last_checked).total_seconds() / 60.0
+        if elapsed < settings.VOLUME_CHECK_INTERVAL_MINUTES:
+            return []
+
+    # Bound retries on failure so we don't hammer the source.
+    last_attempt = _parse_iso(vol_state.get("last_attempt_utc"))
+    if last_attempt is not None:
+        if (now - last_attempt).total_seconds() / 60.0 < config.VOLUME_RETRY_MINUTES:
+            return []
+    vol_state["last_attempt_utc"] = now.isoformat()
+
+    candles = volume.get_recent_candles()
+    if not candles or len(candles) < 2:
+        logger.warning("Volume data unavailable; will retry later.")
+        return []
+
+    vol_state["last_checked_utc"] = now.isoformat()
+
+    latest = candles[-1]
+    baseline = candles[-(config.VOLUME_LOOKBACK_CANDLES + 1):-1]
+    if not baseline:
+        baseline = candles[:-1]
+    if not baseline:
+        return []
+
+    avg_buy = sum(c["buy"] for c in baseline) / len(baseline)
+    avg_sell = sum(c["sell"] for c in baseline) / len(baseline)
+    threshold = settings.VOLUME_THRESHOLD_PCT
+
+    alerts: list[str] = []
+
+    # Buy-side spike.
+    if (
+        latest["buy"] >= config.VOLUME_MIN_BTC
+        and avg_buy > 0
+        and vol_state.get("last_buy_alert_open") != latest["open_time"]
+    ):
+        change = (latest["buy"] - avg_buy) / avg_buy * 100.0
+        if change >= threshold:
+            alerts.append(
+                f"📈 Резкий рост объёма ПОКУПОК: {fmt_pct_signed(change)} к среднему. "
+                f"За {config.VOLUME_KLINE_INTERVAL}: {fmt_btc(latest['buy'])} BTC "
+                f"(обычно ~{fmt_btc(avg_buy)} BTC)."
+            )
+            vol_state["last_buy_alert_open"] = latest["open_time"]
+
+    # Sell-side spike.
+    if (
+        latest["sell"] >= config.VOLUME_MIN_BTC
+        and avg_sell > 0
+        and vol_state.get("last_sell_alert_open") != latest["open_time"]
+    ):
+        change = (latest["sell"] - avg_sell) / avg_sell * 100.0
+        if change >= threshold:
+            alerts.append(
+                f"📉 Резкий рост объёма ПРОДАЖ: {fmt_pct_signed(change)} к среднему. "
+                f"За {config.VOLUME_KLINE_INTERVAL}: {fmt_btc(latest['sell'])} BTC "
+                f"(обычно ~{fmt_btc(avg_sell)} BTC)."
+            )
+            vol_state["last_sell_alert_open"] = latest["open_time"]
+
+    return alerts
+
+
+# ---------------------------------------------------------------------------
+# ALERT 6 — large fund / MicroStrategy holdings changes
+# ---------------------------------------------------------------------------
+def check_treasuries(state: dict, now: datetime) -> list[str]:
+    """Alert when a tracked fund's BTC holdings change (buy/sell)."""
+    tre_state = state.setdefault("treasuries", _default_state()["treasuries"])
+
+    et = ZoneInfo(config.EASTERN_TZ)
+    now_et = now.astimezone(et)
+    today_et = now_et.date().isoformat()
+
+    if now_et.hour < settings.TREASURY_CHECK_HOUR_ET:
+        return []
+    if tre_state.get("last_checked_et_date") == today_et:
+        return []
+
+    last_attempt = _parse_iso(tre_state.get("last_attempt_utc"))
+    if last_attempt is not None:
+        if (now - last_attempt).total_seconds() / 60.0 < config.TREASURY_RETRY_MINUTES:
+            return []
+    tre_state["last_attempt_utc"] = now.isoformat()
+
+    holdings = treasuries.get_holdings()
+    if not holdings:
+        logger.warning("Treasury holdings unavailable; will retry later.")
+        return []
+
+    tre_state["last_checked_et_date"] = today_et
+
+    known: dict = tre_state.setdefault("holdings", {})
+    alerts: list[str] = []
+    for name, current in holdings.items():
+        previous = known.get(name)
+        known[name] = current  # always record the latest figure
+        if previous is None:
+            continue  # first observation: set a baseline, no alert
+        delta = current - previous
+        if abs(delta) < config.TREASURY_MIN_BTC_CHANGE:
+            continue
+        if delta > 0:
+            alerts.append(
+                f"🟩 Крупный фонд ДОКУПИЛ BTC: {name} +{fmt_btc(delta)} BTC. "
+                f"Всего: {fmt_btc(current)} BTC."
+            )
+        else:
+            alerts.append(
+                f"🟥 Крупный фонд ПРОДАЛ BTC: {name} \u2212{fmt_btc(delta)} BTC. "
+                f"Всего: {fmt_btc(current)} BTC."
+            )
+
+    return alerts
+
+
+# ---------------------------------------------------------------------------
 # Dispatch
 # ---------------------------------------------------------------------------
 def _dispatch(alerts: list[str]) -> None:
@@ -452,8 +644,12 @@ def run_once(state: dict) -> None:
     logger.info("Current BTC price: $%s", fmt_money(price))
 
     # Price-based checks (every poll).
+    step_alerts = check_price_step(state, price)
     level_alerts = check_price_levels(state, price)
     vol_alerts = check_volatility(state, price, now)
+
+    # Volume spikes (own cadence).
+    volume_alerts = check_volume(state, now)
 
     # FOMC check on its own cadence.
     fomc_alerts: list[str] = []
@@ -468,7 +664,18 @@ def run_once(state: dict) -> None:
     # ETF check (self-gated to once per day after the ET hour).
     etf_alerts = check_etf_flows(state, now)
 
-    _dispatch(level_alerts + vol_alerts + fomc_alerts + etf_alerts)
+    # Treasuries / large-fund holdings (self-gated to once per day).
+    treasury_alerts = check_treasuries(state, now)
+
+    _dispatch(
+        step_alerts
+        + level_alerts
+        + vol_alerts
+        + volume_alerts
+        + fomc_alerts
+        + etf_alerts
+        + treasury_alerts
+    )
     save_state(state)
 
 
@@ -489,9 +696,11 @@ def main() -> None:
         send_telegram_message(
             f"✅ Бот запущен, мониторю BTC. Текущая цена: ${fmt_money(startup_price)}"
         )
-        # Seed last_price/history so the first poll has a baseline.
+        # Seed last_price/history/step anchor so the first poll has a baseline.
         if state.get("last_price") is None:
             state["last_price"] = startup_price
+        if state.get("step_ref") is None:
+            state["step_ref"] = startup_price
         state.setdefault("price_history", []).append(
             [now_utc().isoformat(), startup_price]
         )

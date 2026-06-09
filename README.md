@@ -4,9 +4,13 @@ A small, dependency-light Python 3 bot that monitors the Bitcoin price and sends
 you Telegram alerts for:
 
 1. **Price-level crossings** — fires once per crossing, auto re-arms.
-2. **1-hour volatility spikes** — with a configurable cooldown.
-3. **FOMC meeting reminders** — 24h and 2h before each decision.
-4. **Spot BTC-ETF daily net-flow reversals** — via a swappable data provider.
+2. **Fixed $-step moves** — an alert every `$500` up/down move (configurable).
+3. **1-hour volatility spikes** — with a configurable cooldown.
+4. **FOMC meeting reminders** — 24h and 2h before each decision.
+5. **Spot BTC-ETF daily net-flow reversals** — via a swappable data provider.
+6. **Buy/sell volume spikes** — surges in buying or selling volume (Binance).
+7. **Large-fund / MicroStrategy holdings changes** — alerts when a tracked fund
+   buys or sells BTC (swappable data provider).
 
 All alert text is in Russian. The bot runs as a single process with one main
 loop and persists everything to `state.json`, so it survives restarts and never
@@ -19,9 +23,11 @@ re-fires an already-fired event.
 | File              | Purpose                                                        |
 | ----------------- | ------------------------------------------------------------- |
 | `main.py`         | Main loop and all alert logic.                                 |
-| `config.py`       | Editable static config: price levels, FOMC dates, endpoints.  |
+| `config.py`       | Editable static config: price levels, step, FOMC, funds.      |
 | `settings.py`     | Loads secrets/tunables from `.env` (via `python-dotenv`).     |
 | `etf_flows.py`    | Swappable ETF net-flow provider (default: Farside Investors).  |
+| `volume.py`       | Buy/sell volume provider (Binance klines).                     |
+| `treasuries.py`   | Swappable fund-holdings provider (default: bitcointreasuries). |
 | `requirements.txt`| Python dependencies.                                           |
 | `.env.example`    | Template for your `.env` (chat id already filled in).         |
 | `.gitignore`      | Excludes `.env` and `state.json`.                             |
@@ -135,6 +141,37 @@ PRICE_LEVELS_DOWN = [61000, 60000, 59000]
 PRICE_LEVELS_UP   = [63000, 64000, 65000, 66000]
 ```
 
+### Fixed $-step alert
+
+Edit `config.py` (`PRICE_STEP_USD = 500`). You get an alert on every full step
+up or down. It uses full-step hysteresis, so it never spams when the price
+wobbles around a boundary. Set it to `0` to disable.
+
+### Buy/sell volume spikes
+
+Edit `.env`:
+
+```ini
+VOLUME_THRESHOLD_PCT=50.0          # % above the baseline average to alert
+VOLUME_CHECK_INTERVAL_MINUTES=15   # how often to check
+```
+
+The baseline window and candle size live in `config.py`
+(`VOLUME_LOOKBACK_CANDLES`, `VOLUME_KLINE_INTERVAL`).
+
+### Large funds / MicroStrategy
+
+Edit `TREASURY_COMPANIES` in `config.py` to add/remove tracked holders (use the
+bitcointreasuries.net public-company slug), and set the daily check hour in
+`.env` (`TREASURY_CHECK_HOUR_ET`):
+
+```python
+TREASURY_COMPANIES = [
+    ("MicroStrategy (Strategy)", "strategy"),
+    # ("Marathon (MARA)", "marathon-digital-holdings"),
+]
+```
+
 ### Volatility threshold / cooldown / poll interval
 
 Edit `.env`:
@@ -182,6 +219,19 @@ ETF_STREAK_DAYS=3        # consecutive same-direction days before a reversal
   `get_etf_net_flow()`, so you can later swap in another source (e.g. SoSoValue
   or CoinGlass) **without touching the bot logic**.
 
+## Important notes about volume and fund-holdings data
+
+- **Buy/sell volume** comes from **Binance klines** (buy = taker-buy base volume,
+  sell = total − buy). It requires Binance to be reachable from your server; if
+  Binance is blocked in your region the check is skipped (there is no buy/sell
+  split on the CoinGecko fallback). The price feed itself still falls back to
+  CoinGecko.
+- **Fund holdings** (MicroStrategy/Strategy, etc.) are scraped **daily** from
+  bitcointreasuries.net. Holdings update only when a company discloses a trade,
+  so alerts are infrequent. If the page layout changes, the entry is logged and
+  skipped — the bot keeps running — and the provider (`treasuries.py`) can be
+  swapped for an API without touching the logic.
+
 ---
 
 ## How state works
@@ -192,6 +242,9 @@ All runtime state lives in `state.json` (git-ignored):
 - `last_volatility_alert` (cooldown)
 - `fired_fomc` (so each reminder fires once)
 - `levels` (per-level armed/disarmed status)
+- `step_ref` (anchor for the fixed $-step alerts)
 - `etf` (recent daily flow signs + reported reversals + last check date)
+- `volume` (last-alerted candle per direction + last check time)
+- `treasuries` (last known holdings per fund + last check date)
 
 Delete `state.json` to reset the bot to a clean slate.

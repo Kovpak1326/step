@@ -7,7 +7,9 @@ loaded separately via :mod:`settings` / ``python-dotenv``.
 
 Edit:
   * PRICE_LEVELS_DOWN / PRICE_LEVELS_UP  -> the price levels you want alerts on
+  * PRICE_STEP_USD                       -> the fixed $-step alert size
   * FOMC_MEETINGS                        -> the FOMC decision dates
+  * TREASURY_COMPANIES                   -> the funds/companies to watch
 """
 
 from __future__ import annotations
@@ -20,6 +22,15 @@ from __future__ import annotations
 # Each level fires once per crossing and re-arms when price moves back across it.
 PRICE_LEVELS_DOWN = [61000, 60000, 59000]
 PRICE_LEVELS_UP = [63000, 64000, 65000, 66000]
+
+# ---------------------------------------------------------------------------
+# PRICE STEP (USD) — fixed-grid move alerts
+# ---------------------------------------------------------------------------
+# Send an alert every time the price moves a full PRICE_STEP_USD up or down from
+# the last anchor. Uses full-step hysteresis (the anchor only moves after a step
+# fires), so it never spams when the price oscillates around a boundary.
+# Set to 0 to disable.
+PRICE_STEP_USD = 500
 
 # ---------------------------------------------------------------------------
 # FOMC MEETINGS (2026)
@@ -67,11 +78,42 @@ FOMC_CHECK_INTERVAL_MINUTES = 5
 # instead of hammering the source on every poll for the rest of the day.
 ETF_RETRY_MINUTES = 60
 
+# ---------------------------------------------------------------------------
+# VOLUME (buy/sell) spike detection
+# ---------------------------------------------------------------------------
+# Buy/sell volume comes from Binance klines (taker buy base volume; sell =
+# total - buy). The latest CLOSED candle is compared against the average of the
+# previous VOLUME_LOOKBACK_CANDLES candles. Requires Binance to be reachable
+# (there is no buy/sell split fallback).
+VOLUME_KLINE_INTERVAL = "1h"          # candle size used for volume checks
+VOLUME_LOOKBACK_CANDLES = 24          # baseline window (e.g. last 24h)
+# Ignore candles whose volume is below this (BTC) to avoid noise on thin data.
+VOLUME_MIN_BTC = 50.0
+# Bound retries when the volume fetch fails.
+VOLUME_RETRY_MINUTES = 10
+
+# ---------------------------------------------------------------------------
+# TREASURIES — large funds / corporate holders to watch (incl. MicroStrategy)
+# ---------------------------------------------------------------------------
+# Each entry: (display_name, bitcointreasuries.net public-company slug).
+# Find a slug from the page URL, e.g.
+#   https://bitcointreasuries.net/public-companies/strategy  -> "strategy"
+# MicroStrategy rebranded to "Strategy" (slug: strategy).
+TREASURY_COMPANIES = [
+    ("MicroStrategy (Strategy)", "strategy"),
+]
+BITCOINTREASURIES_BASE = "https://bitcointreasuries.net/public-companies/"
+# Minimum holdings change (BTC) before an alert fires (filters tiny revisions).
+TREASURY_MIN_BTC_CHANGE = 1.0
+# Bound retries when the treasuries fetch fails.
+TREASURY_RETRY_MINUTES = 60
+
 # HTTP request timeout (seconds) for all outbound calls.
 HTTP_TIMEOUT_SECONDS = 15
 
 # API endpoints.
 BINANCE_PRICE_URL = "https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT"
+BINANCE_KLINES_URL = "https://api.binance.com/api/v3/klines"
 COINGECKO_PRICE_URL = (
     "https://api.coingecko.com/api/v3/simple/price"
     "?ids=bitcoin&vs_currencies=usd"

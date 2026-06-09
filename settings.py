@@ -56,6 +56,17 @@ VOLATILITY_COOLDOWN_MINUTES = _get_int("VOLATILITY_COOLDOWN_MINUTES", 60)
 ETF_CHECK_HOUR_ET = _get_int("ETF_CHECK_HOUR_ET", 22)
 ETF_STREAK_DAYS = _get_int("ETF_STREAK_DAYS", 3)
 
+# --- Volume spike checks --------------------------------------------------
+# A candle's buy/sell volume must exceed the baseline average by this percent
+# to fire an alert.
+VOLUME_THRESHOLD_PCT = _get_float("VOLUME_THRESHOLD_PCT", 50.0)
+# How often to run the volume check (minutes).
+VOLUME_CHECK_INTERVAL_MINUTES = _get_int("VOLUME_CHECK_INTERVAL_MINUTES", 15)
+
+# --- Treasury (large funds / MicroStrategy) checks ------------------------
+# Run the holdings check once per day after this hour (US Eastern).
+TREASURY_CHECK_HOUR_ET = _get_int("TREASURY_CHECK_HOUR_ET", 9)
+
 
 def validate() -> list[str]:
     """Return a list of human-readable problems with the current config."""
