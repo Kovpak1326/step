@@ -65,6 +65,25 @@ def fmt_btc(value: float) -> str:
     return f"{abs(round(value)):,}".replace(",", "\u00a0")
 
 
+def fmt_timestamp(dt: datetime) -> str:
+    """Render a UTC datetime in the configured alert timezone.
+
+    Example: ``09.06.2026, 14:05:33 (MSK)``. Falls back to UTC on a bad tz.
+    """
+    try:
+        tz = ZoneInfo(settings.ALERT_TIMEZONE)
+    except Exception:  # noqa: BLE001 - never fail an alert over a bad tz name
+        tz = timezone.utc
+    local = dt.astimezone(tz)
+    label = local.tzname() or "UTC"
+    return f"{local.strftime('%d.%m.%Y, %H:%M:%S')} ({label})"
+
+
+def _with_timestamp(text: str) -> str:
+    """Append the current date/time line to an alert message."""
+    return f"{text}\n🕒 {fmt_timestamp(now_utc())}"
+
+
 # ---------------------------------------------------------------------------
 # State persistence
 # ---------------------------------------------------------------------------
@@ -439,10 +458,13 @@ def check_etf_flows(state: dict, now: datetime) -> list[str]:
             return []
     etf_state["last_attempt_utc"] = now.isoformat()
 
-    net_flow = etf_flows.get_etf_net_flow()
-    if net_flow is None:
+    details = etf_flows.get_etf_flow_details()
+    if details is None or details.get("total_usd") is None:
         logger.warning("ETF net flow unavailable; will retry later.")
         return []
+
+    net_flow = details["total_usd"]
+    by_issuer = details.get("by_issuer") or {}
 
     # Success: this counts as today's check.
     etf_state["last_checked_et_date"] = today_et
@@ -457,6 +479,20 @@ def check_etf_flows(state: dict, now: datetime) -> list[str]:
     streak = settings.ETF_STREAK_DAYS
     prev_signs = recent[-streak:] if streak > 0 else []
 
+    def _key_player(direction: int) -> str:
+        """Name the issuer that contributed most in ``direction`` (+1/-1)."""
+        if not by_issuer:
+            return ""
+        if direction > 0:
+            name, value = max(by_issuer.items(), key=lambda kv: kv[1])
+            if value <= 0:
+                return ""
+            return f" (ключевой игрок: {name}, +${fmt_money(value)})"
+        name, value = min(by_issuer.items(), key=lambda kv: kv[1])
+        if value >= 0:
+            return ""
+        return f" (ключевой игрок: {name}, \u2212${fmt_money(value)})"
+
     alerts: list[str] = []
     reported: list = etf_state.setdefault("reported", [])
     if len(prev_signs) >= streak and streak > 0:
@@ -468,6 +504,7 @@ def check_etf_flows(state: dict, now: datetime) -> list[str]:
                 alerts.append(
                     "🟢 Разворот потоков ETF: первый приток после серии оттоков. "
                     f"Чистый поток за день: +${fmt_money(net_flow)}"
+                    f"{_key_player(1)}"
                 )
                 reported.append(key)
         elif all_in and today_sign < 0:
@@ -476,6 +513,7 @@ def check_etf_flows(state: dict, now: datetime) -> list[str]:
                 alerts.append(
                     "🔻 Разворот потоков ETF: первый отток после серии притоков. "
                     f"Чистый поток за день: \u2212${fmt_money(net_flow)}"
+                    f"{_key_player(-1)}"
                 )
                 reported.append(key)
 
@@ -609,12 +647,12 @@ def check_treasuries(state: dict, now: datetime) -> list[str]:
             continue
         if delta > 0:
             alerts.append(
-                f"🟩 Крупный фонд ДОКУПИЛ BTC: {name} +{fmt_btc(delta)} BTC. "
+                f"🟩 Крупный фонд докупил BTC ({name}): +{fmt_btc(delta)} BTC. "
                 f"Всего: {fmt_btc(current)} BTC."
             )
         else:
             alerts.append(
-                f"🟥 Крупный фонд ПРОДАЛ BTC: {name} \u2212{fmt_btc(delta)} BTC. "
+                f"🟥 Крупный фонд продал BTC ({name}): \u2212{fmt_btc(delta)} BTC. "
                 f"Всего: {fmt_btc(current)} BTC."
             )
 
@@ -627,7 +665,7 @@ def check_treasuries(state: dict, now: datetime) -> list[str]:
 def _dispatch(alerts: list[str]) -> None:
     for msg in alerts:
         logger.info("ALERT: %s", msg)
-        send_telegram_message(msg)
+        send_telegram_message(_with_timestamp(msg))
 
 
 # ---------------------------------------------------------------------------
@@ -694,7 +732,9 @@ def main() -> None:
     startup_price = get_price()
     if startup_price is not None:
         send_telegram_message(
-            f"✅ Бот запущен, мониторю BTC. Текущая цена: ${fmt_money(startup_price)}"
+            _with_timestamp(
+                f"✅ Бот запущен, мониторю BTC. Текущая цена: ${fmt_money(startup_price)}"
+            )
         )
         # Seed last_price/history/step anchor so the first poll has a baseline.
         if state.get("last_price") is None:

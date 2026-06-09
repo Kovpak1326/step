@@ -100,7 +100,7 @@ VOLUME_RETRY_MINUTES = 10
 #   https://bitcointreasuries.net/public-companies/strategy  -> "strategy"
 # MicroStrategy rebranded to "Strategy" (slug: strategy).
 TREASURY_COMPANIES = [
-    ("MicroStrategy (Strategy)", "strategy"),
+    ("MicroStrategy/Strategy", "strategy"),
 ]
 BITCOINTREASURIES_BASE = "https://bitcointreasuries.net/public-companies/"
 # Minimum holdings change (BTC) before an alert fires (filters tiny revisions).

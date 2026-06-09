@@ -47,6 +47,10 @@ def _get_float(name: str, default: float) -> float:
 TELEGRAM_BOT_TOKEN = _get_str("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = _get_str("TELEGRAM_CHAT_ID", "226303129")
 
+# Timezone used to stamp the date/time on every alert (IANA name, e.g.
+# "Europe/Moscow", "Europe/Kyiv", "UTC"). Falls back to UTC if invalid.
+ALERT_TIMEZONE = _get_str("ALERT_TIMEZONE", "Europe/Moscow")
+
 # --- Polling / volatility -------------------------------------------------
 POLL_INTERVAL_SECONDS = _get_int("POLL_INTERVAL_SECONDS", 60)
 VOLATILITY_THRESHOLD_PCT = _get_float("VOLATILITY_THRESHOLD_PCT", 3.0)

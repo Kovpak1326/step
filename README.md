@@ -12,6 +12,10 @@ you Telegram alerts for:
 7. **Large-fund / MicroStrategy holdings changes** — alerts when a tracked fund
    buys or sells BTC (swappable data provider).
 
+Every alert is stamped with the **date and time** (in the timezone set by
+`ALERT_TIMEZONE`, default `Europe/Moscow`), and where a **key player** drives the
+move (a fund, or the dominant ETF issuer of the day) it is named in parentheses.
+
 All alert text is in Russian. The bot runs as a single process with one main
 loop and persists everything to `state.json`, so it survives restarts and never
 re-fires an already-fired event.
@@ -180,6 +184,15 @@ Edit `.env`:
 POLL_INTERVAL_SECONDS=60
 VOLATILITY_THRESHOLD_PCT=3.0
 VOLATILITY_COOLDOWN_MINUTES=60
+```
+
+### Alert timezone (date/time stamp)
+
+Every alert ends with a line like `🕒 09.06.2026, 14:05:33 (MSK)`. Set the zone
+in `.env`:
+
+```ini
+ALERT_TIMEZONE=Europe/Moscow
 ```
 
 ### FOMC dates
